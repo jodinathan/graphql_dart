@@ -75,6 +75,9 @@ GraphQLSchema graphQLSchema(
 Null resolveToNull(_, __) => null;
 
 /// An exception that occurs during execution of a GraphQL query.
+///
+/// O pedido inválido é a subclasse [GraphQLRequestException]; esta classe
+/// sozinha é defeito do servidor (valor do resolvedor fora do tipo declarado).
 class GraphQLException implements Exception {
   /// A list of all specific errors, with text representation, that caused this exception.
   final List<GraphQLExceptionError> errors;
@@ -106,6 +109,30 @@ class GraphQLException implements Exception {
 
   @override
   String toString() => conv.JsonEncoder.withIndent('  ').convert(toJson());
+}
+
+/// O pedido não serve ao esquema: o texto não se lê, a operação não existe,
+/// uma variável ou um argumento falta ou não passa na validação, um campo de
+/// objeto vem sem subseleção. É culpa de quem chamou, nunca defeito do
+/// servidor. Ex.: `{ gym }`, com `gym` de tipo objeto, lança
+/// `GraphQLRequestException.fromMessage('Field "gym" of type "Gym" must have
+/// a selection of subfields.')`.
+class GraphQLRequestException extends GraphQLException {
+  GraphQLRequestException(super.errors);
+
+  factory GraphQLRequestException.fromMessage(String message) =>
+      GraphQLRequestException([GraphQLExceptionError(message)]);
+
+  factory GraphQLRequestException.fromSourceSpan(
+          String message, FileSpan span) =>
+      GraphQLRequestException([
+        GraphQLExceptionError(
+          message,
+          locations: [
+            GraphExceptionErrorLocation.fromSourceLocation(span.start)
+          ],
+        ),
+      ]);
 }
 
 /// One of an arbitrary number of errors that may occur during the execution of a GraphQL query.

@@ -462,9 +462,7 @@ class CollectTypes {
         inputs: [GraphQLFieldInput('name', graphQLString.nonNullable())],
         resolve: (_, args) {
           var name = args['name'] as String?;
-          return allTypes.firstWhere((t) => t!.name == name,
-              orElse: () => throw GraphQLException.fromMessage(
-                  'No type named "$name" exists.'));
+          return allTypes.firstWhereOrNull((t) => t!.name == name);
         },
       ),
     ];
