@@ -21,7 +21,9 @@ class JsonPathArgument {
       this.path, this.definition, this.defaultValue, this.variableValues)
       : _spl = path.split('.') {
     if (_spl.isEmpty || _spl.length < 2 || _spl.first != r'$') {
-      throw 'Bad json path $path';
+      throw GraphQLRequestException.fromMessage(
+          'Bad json path "$path": it must start '
+          r"with '$.'.");
     }
 
     _spl.removeAt(0);
@@ -137,12 +139,17 @@ class GraphQL {
         default:
           return customTypes.firstWhere((t) {
             return t.name == name;
-          },
-              orElse: () =>
-                  throw ArgumentError('Unknown GraphQL type: "$name"'));
+          }, orElse: () {
+            final message = 'Unknown type "$name".';
+            if (typeName.span case final span?) {
+              throw GraphQLRequestException.fromSourceSpan(message, span);
+            }
+            throw GraphQLRequestException.fromMessage(message);
+          });
       }
     } else {
-      throw ArgumentError('Invalid GraphQL type: "${ctx.span.text}"');
+      throw GraphQLRequestException.fromSourceSpan(
+          'Invalid type "${ctx.span.text}".', ctx.span);
     }
   }
 
@@ -165,14 +172,25 @@ class GraphQL {
     String text, {
     sourceUrl,
   }) {
-    var tokens = scan(text, sourceUrl: sourceUrl);
+    final List<Token> tokens;
+    try {
+      tokens = scan(text, sourceUrl: sourceUrl);
+    } on SyntaxError catch (e) {
+      throw GraphQLRequestException([
+        GraphQLExceptionError(e.message, locations: [
+          if (e.span case final span?)
+            GraphExceptionErrorLocation.fromSourceLocation(span.start),
+        ]),
+      ]);
+    }
     var parser = Parser(tokens);
     var document = parser.parseDocument();
 
     if (parser.errors.isNotEmpty) {
-      throw GraphQLException(parser.errors
+      throw GraphQLRequestException(parser.errors
           .map((e) => GraphQLExceptionError(e.message, locations: [
-                GraphExceptionErrorLocation.fromSourceLocation(e.span!.start)
+                if (e.span case final span?)
+                  GraphExceptionErrorLocation.fromSourceLocation(span.start),
               ]))
           .toList());
     }
@@ -207,15 +225,15 @@ class GraphQL {
     if (operationName == null) {
       return switch (ops.length) {
         1 => ops.first,
-        0 => throw GraphQLException.fromMessage(
+        0 => throw GraphQLRequestException.fromMessage(
             'This document does not define any operations.'),
-        final count => throw GraphQLException.fromMessage(
+        final count => throw GraphQLRequestException.fromMessage(
             'This document defines $count operations; send operationName '
             'to choose the one to run.'),
       };
     } else {
       return ops.firstWhere((d) => d.name == operationName,
-          orElse: (() => throw GraphQLException.fromMessage(
+          orElse: (() => throw GraphQLRequestException.fromMessage(
               'Missing required operation "$operationName".')));
     }
   }
@@ -251,16 +269,23 @@ class GraphQL {
         if (defaultValue != null) {
           toSet = defaultValue.value.computeValue(variableValues);
         } else if (!variableType.isNullable && jp == null) {
-          throw GraphQLException.fromSourceSpan(
+          throw GraphQLRequestException.fromSourceSpan(
               'Missing required variable "$variableName".',
               variableDefinition.span);
         }
       } else {
         var type = convertType(variableType);
-        var validation = type.validate(variableName, value);
+        final ValidationResult validation;
+        try {
+          validation = type.validate(variableName, value);
+        } on TypeError {
+          throw GraphQLRequestException.fromSourceSpan(
+              'Invalid value for variable "$variableName".',
+              variableDefinition.span);
+        }
 
         if (!validation.successful) {
-          throw GraphQLException(validation.errors
+          throw GraphQLRequestException(validation.errors
               .map((e) => GraphQLExceptionError(e, locations: [
                     GraphExceptionErrorLocation.fromSourceLocation(
                         variableDefinition.span.start)
@@ -322,7 +347,7 @@ class GraphQL {
     var mutationType = schema.mutationType;
 
     if (mutationType == null) {
-      throw GraphQLException.fromMessage(
+      throw GraphQLRequestException.fromMessage(
           'The schema does not define a mutation type.');
     }
 
@@ -354,7 +379,7 @@ class GraphQL {
     var selectionSet = subscription.selectionSet;
     var subscriptionType = schema.subscriptionType;
     if (subscriptionType == null) {
-      throw GraphQLException.fromSourceSpan(
+      throw GraphQLRequestException.fromSourceSpan(
           'The schema does not define a subscription type.',
           subscription.span!);
     }
@@ -362,7 +387,7 @@ class GraphQL {
         collectFields(document, subscriptionType, selectionSet, variableValues);
 
     if (objFields.length != 1) {
-      throw GraphQLException.fromSourceSpan(
+      throw GraphQLRequestException.fromSourceSpan(
           'The grouped field set from this query must have exactly one entry.',
           selectionSet.span!);
     }
@@ -402,7 +427,7 @@ class GraphQL {
     var selectionSet = subscription.selectionSet;
     var subscriptionType = schema.subscriptionType;
     if (subscriptionType == null) {
-      throw GraphQLException.fromSourceSpan(
+      throw GraphQLRequestException.fromSourceSpan(
           'The schema does not define a subscription type.',
           subscription.span!);
     }
@@ -423,11 +448,16 @@ class GraphQL {
       rootValue, String? fieldName, Map<String, dynamic> argumentValues) async {
     var field = subscriptionType.fields.firstWhere((f) => f.name == fieldName,
         orElse: () {
-      throw GraphQLException.fromMessage(
+      throw GraphQLRequestException.fromMessage(
           'No subscription field named "$fieldName" is defined.');
     });
     var resolver = field.resolve!;
-    var result = await resolver(rootValue, argumentValues);
+    final dynamic result;
+    try {
+      result = await resolver(rootValue, argumentValues);
+    } on GraphQLRequestException catch (e, st) {
+      Error.throwWithStackTrace(GraphQLException(e.errors), st);
+    }
     if (result is Stream) {
       return result;
     } else {
@@ -562,7 +592,7 @@ class GraphQL {
     var fieldName =
         field.field?.fieldName.alias?.name ?? field.field?.fieldName.name;
     var desiredField = objectType.fields.firstWhere((f) => f.name == fieldName,
-        orElse: (() => throw FormatException(
+        orElse: (() => throw GraphQLRequestException.fromMessage(
             '${objectType.name} has no field named "$fieldName".')));
     var argumentDefinitions = desiredField.inputs;
 
@@ -573,22 +603,39 @@ class GraphQL {
 
       var argumentValue =
           argumentValues?.firstWhereOrNull((a) => a.name == argumentName);
+      final valueContext = argumentValue?.value;
 
-      if (argumentValue == null || argumentValue.value is NullValueContext) {
+      if (valueContext != null) {
+        if (_undeclaredVariable(valueContext, variableValues)
+            case final missing?) {
+          throw GraphQLRequestException.fromSourceSpan(
+              'Unknown variable: "${missing.name}"', missing.span);
+        }
+      }
+
+      final inputValue = valueContext == null ||
+              valueContext is NullValueContext
+          ? null
+          : valueContext.computeValue(variableValues as Map<String, dynamic>);
+
+      if (inputValue == null) {
         if (defaultValue != null || argumentDefinition.defaultsToNull) {
           coercedValues[argumentName] = defaultValue;
         } else if (argumentType is GraphQLNonNullableType) {
-          throw GraphQLException.fromMessage(
+          throw GraphQLRequestException.fromMessage(
               'Missing value for argument "$argumentName" of field "$fieldName".');
         } else {
           continue;
         }
       } else {
-        var inputValue = argumentValue.value
-            .computeValue(variableValues as Map<String, dynamic>);
+        final valueStart = valueContext?.span?.start;
+        final valueLocations = <GraphExceptionErrorLocation>[
+          if (valueStart != null)
+            GraphExceptionErrorLocation.fromSourceLocation(valueStart),
+        ];
 
         if (argumentType case GraphQLNonNullableType type) {
-          if (type.ofType case GraphQLObjectType type when inputValue != null) {
+          if (type.ofType case GraphQLObjectType type) {
             argumentType = GraphQLNonNullableType(
                 type.findBetterType(argumentName, inputValue));
           }
@@ -596,56 +643,42 @@ class GraphQL {
           argumentType = type.findBetterType(argumentName, inputValue);
         }
 
+        final ValidationResult validation;
         try {
-          final validation = argumentType.validate(argumentName, inputValue);
+          validation = argumentType.validate(argumentName, inputValue);
+        } on TypeError {
+          throw GraphQLRequestException([
+            GraphQLExceptionError(
+              'Invalid value for argument "$argumentName" of field '
+              '"$fieldName".',
+              locations: valueLocations,
+            ),
+          ]);
+        }
 
-          if (!validation.successful) {
-            var errors = <GraphQLExceptionError>[
-              GraphQLExceptionError(
-                '1Type coercion error for value of argument "$argumentName" of field "$fieldName". ($inputValue)\n-----> Are you selecting the "data {id}"?\n$argumentType',
-                locations: [
-                  GraphExceptionErrorLocation.fromSourceLocation(
-                      argumentValue.value.span!.start)
-                ],
-              )
-            ];
+        if (!validation.successful) {
+          throw GraphQLRequestException([
+            GraphQLExceptionError(
+              'Invalid value for argument "$argumentName" of field '
+              '"$fieldName".',
+              locations: valueLocations,
+            ),
+            for (var error in validation.errors)
+              GraphQLExceptionError(error, locations: valueLocations),
+          ]);
+        }
 
-            for (var error in validation.errors) {
-              var err = argumentValue.value.span?.start;
-              var locations = <GraphExceptionErrorLocation>[];
-              if (err != null) {
-                locations
-                    .add(GraphExceptionErrorLocation.fromSourceLocation(err));
-              }
-              errors.add(
-                GraphQLExceptionError(
-                  error,
-                  locations: locations,
-                ),
-              );
-            }
-
-            throw GraphQLException(errors);
-          } else {
-            final coercedValue = argumentType.deserialize(inputValue);
-
-            coercedValues[argumentName] = coercedValue;
-          }
+        try {
+          coercedValues[argumentName] = argumentType.deserialize(inputValue);
         } on TypeError catch (e) {
-          var err = argumentValue.value.span?.start;
-          var locations = <GraphExceptionErrorLocation>[];
-          if (err != null) {
-            locations.add(GraphExceptionErrorLocation.fromSourceLocation(err));
-          }
-
           throw GraphQLException(<GraphQLExceptionError>[
             GraphQLExceptionError(
               'Type coercion error for value of argument "$argumentName" of field "$fieldName". \n[$inputValue]',
-              locations: locations,
+              locations: valueLocations,
             ),
             GraphQLExceptionError(
               e.toString(),
-              locations: locations,
+              locations: valueLocations,
             ),
           ]);
         }
@@ -653,6 +686,31 @@ class GraphQL {
     }
 
     return coercedValues;
+  }
+
+  /// A primeira variável que [value] usa, em qualquer nível (lista ou
+  /// objeto), sem entrada em [variables]: a variável que o documento não
+  /// declarou. Nula quando todas as variáveis usadas existem. A variável
+  /// declarada sem valor tem entrada (com nulo) e não conta.
+  VariableContext? _undeclaredVariable(
+      InputValueContext value, Map<String?, dynamic> variables) {
+    switch (value) {
+      case VariableContext():
+        return variables.containsKey(value.name) ? null : value;
+      case ListValueContext():
+        for (final item in value.values) {
+          if (_undeclaredVariable(item, variables) case final missing?) {
+            return missing;
+          }
+        }
+      case ObjectValueContext():
+        for (final field in value.fields) {
+          if (_undeclaredVariable(field.value, variables) case final missing?) {
+            return missing;
+          }
+        }
+    }
+    return null;
   }
 
   Future resolveFieldValue(GraphQLObjectType objectType, dynamic objectValue,
@@ -664,12 +722,23 @@ class GraphQL {
       return objectValue[fieldName];
     } else if (fieldResolve == null) {
       if (defaultFieldResolver != null) {
-        return await defaultFieldResolver!(
-            objectValue, fieldName, argumentValues);
+        try {
+          return await defaultFieldResolver!(
+              objectValue, fieldName, argumentValues);
+        } on GraphQLRequestException catch (e, st) {
+          // O resolvedor é código do servidor: o pedido inválido que sai
+          // dele (um executor aninhado com documento montado pelo servidor)
+          // é defeito, não culpa de quem chamou.
+          Error.throwWithStackTrace(GraphQLException(e.errors), st);
+        }
       }
       return null;
     } else {
-      return await fieldResolve(objectValue, argumentValues);
+      try {
+        return await fieldResolve(objectValue, argumentValues);
+      } on GraphQLRequestException catch (e, st) {
+        Error.throwWithStackTrace(GraphQLException(e.errors), st);
+      }
     }
   }
 
@@ -750,7 +819,7 @@ class GraphQL {
       var subSelectionSet = mergeSelectionSets(fields);
 
       if (subSelectionSet.selections.isEmpty) {
-        throw GraphQLException.fromMessage(
+        throw GraphQLRequestException.fromMessage(
             'Field "$fieldName" of type "${objectType.name}" must have a selection of subfields.');
       }
 
@@ -955,7 +1024,7 @@ class GraphQL {
     if (vv is VariableContext) {
       var vname = vv.name;
       if (!variableValues.containsKey(vname)) {
-        throw GraphQLException.fromSourceSpan(
+        throw GraphQLRequestException.fromSourceSpan(
             'Unknown variable: "$vname"', vv.span);
       }
       return variableValues[vname];
