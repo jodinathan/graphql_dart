@@ -619,7 +619,10 @@ class GraphQL {
           : valueContext.computeValue(variableValues as Map<String, dynamic>);
 
       if (inputValue == null) {
-        if (defaultValue != null || argumentDefinition.defaultsToNull) {
+        if (valueContext is NullValueContext &&
+            argumentType is! GraphQLNonNullableType) {
+          coercedValues[argumentName] = null;
+        } else if (defaultValue != null || argumentDefinition.defaultsToNull) {
           coercedValues[argumentName] = defaultValue;
         } else if (argumentType is GraphQLNonNullableType) {
           throw GraphQLRequestException.fromMessage(

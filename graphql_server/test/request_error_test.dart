@@ -183,6 +183,31 @@ void main() {
       expect(nArgs, isNotNull);
       expect(nArgs!['v'], isNull);
     });
+
+    test('a literal null argument reaches the resolver as a null key',
+        () async {
+      nArgs = null;
+      await run('{ n(v: null) }');
+
+      expect(nArgs, isNotNull);
+      expect(nArgs!.containsKey('v'), isTrue);
+      expect(nArgs!['v'], isNull);
+    });
+
+    test('an absent argument does not reach the resolver', () async {
+      nArgs = null;
+      await run('{ n }');
+
+      expect(nArgs, isNotNull);
+      expect(nArgs!.containsKey('v'), isFalse);
+    });
+
+    test('a literal value argument reaches the resolver', () async {
+      nArgs = null;
+      await run('{ n(v: 3) }');
+
+      expect(nArgs!['v'], 3);
+    });
   });
 
   test('an object field without a selection of subfields', () {
