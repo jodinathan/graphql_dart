@@ -1,5 +1,7 @@
 import 'dart:async';
-import 'package:collection/collection.dart' show IterableExtension;
+import 'dart:collection' show HashSet;
+import 'package:collection/collection.dart'
+    show IdentityEquality, IterableExtension, ListEquality;
 import 'package:graphql_parser2/graphql_parser2.dart';
 import 'package:graphql_schema2/graphql_schema2.dart';
 import 'package:tuple/tuple.dart';
@@ -44,6 +46,14 @@ class JsonPathArgument {
   String toString() => 'JsonPathArgumnet($path)';
 }
 
+/// Uma descida da validação de campos: o tipo percorrido, o tipo do campo de
+/// onde se desceu e o grupo de campos cuja seleção é percorrida.
+typedef _FieldVisit = (
+  GraphQLObjectType,
+  GraphQLObjectType?,
+  List<SelectionContext>
+);
+
 /// A Dart implementation of a GraphQL server.
 class GraphQL {
   /// Any custom types to include in introspection information.
@@ -58,11 +68,17 @@ class GraphQL {
   final Map<GraphQLType, Iterable<GraphQLType>> subtypes;
   late CollectTypes _collectTypes;
 
+  /// Se o documento que seleciona um campo inexistente no tipo é recusado
+  /// com [GraphQLRequestException] antes de qualquer resolvedor rodar.
+  /// Desligado, o campo some da resposta sem erro.
+  final bool rejectUnknownFields;
+
   GraphQL(this._schema,
       {bool introspect = true,
       this.defaultFieldResolver,
       this.subtypes = const {},
-      List<GraphQLType> customTypes = const <GraphQLType>[]}) {
+      List<GraphQLType> customTypes = const <GraphQLType>[],
+      this.rejectUnknownFields = false}) {
     if (customTypes.isNotEmpty == true) {
       this.customTypes.addAll(customTypes);
     }
@@ -206,6 +222,19 @@ class GraphQL {
     final operation = getOperation(document, operationName);
     var coercedVariableValues =
         coerceVariableValues(_schema, operation, variableValues);
+
+    if (rejectUnknownFields) {
+      final rootType = operation.isQuery
+          ? _schema.queryType
+          : operation.isSubscription
+              ? _schema.subscriptionType
+              : _schema.mutationType;
+
+      if (rootType != null) {
+        _rejectUnknownFields(document, operation.selectionSet, rootType,
+            coercedVariableValues, globalVariables, _newFieldVisits());
+      }
+    }
 
     if (operation.isQuery) {
       return await executeQuery(document, operation, _schema,
@@ -914,6 +943,134 @@ class GraphQL {
     }
 
     return SelectionSetContext.merged(selections);
+  }
+
+  /// Percorre [selectionSet] sobre [objectType] pelo mesmo `collectFields` da
+  /// execução e lança [GraphQLRequestException] no primeiro campo que o tipo
+  /// em foco não declara: `Cannot query field "<campo>" on type "<tipo>".`.
+  /// O tipo em foco é [objectType] para o campo selecionado direto e o tipo
+  /// da condição para o campo de dentro de um fragmento `... on X`. Desce na
+  /// seleção de cada campo cujo tipo, sem não-nulo e sem lista, é objeto ou
+  /// interface, no próprio tipo, também quando ele tem tipos possíveis; na
+  /// união, que não tem campos próprios, desce em cada tipo possível.
+  ///
+  /// [variableValues] são as variáveis que o `collectFields` deste nível lê
+  /// (no nível raiz, só as da operação, como em [executeSelectionSet]); os
+  /// níveis de baixo leem [globalVariables] somadas a elas, como o
+  /// [executeField] repassa. [visited] guarda cada descida já feita (tipo,
+  /// tipo pai e grupo de campos), para o fragmento que se inclui a si mesmo
+  /// e a seleção repetida não percorrerem o mesmo trecho de novo.
+  /// [parentType] é o tipo do campo de onde se desceu, que o `collectFields`
+  /// usa para aplicar os fragmentos.
+  void _rejectUnknownFields(
+      DocumentContext document,
+      SelectionSetContext selectionSet,
+      GraphQLObjectType objectType,
+      Map<String, dynamic> variableValues,
+      Map<String, dynamic> globalVariables,
+      Set<_FieldVisit> visited,
+      {GraphQLObjectType? parentType}) {
+    final groupedFieldSet = collectFields(
+        document, objectType, selectionSet, variableValues,
+        parents: [if (parentType != null) parentType]);
+    final fieldVariableValues = Map<String, dynamic>.from(globalVariables)
+      ..addAll(variableValues);
+
+    for (final responseKey in groupedFieldSet.keys) {
+      if (responseKey == null) {
+        continue;
+      }
+
+      final objFields = groupedFieldSet[responseKey]!;
+      final fields = objFields.item2;
+
+      for (final field in fields) {
+        final fieldName =
+            field.field?.fieldName.alias?.name ?? field.field?.fieldName.name;
+
+        if (fieldName == '__typename') {
+          continue;
+        }
+
+        GraphQLType? fieldType;
+
+        for (final type in objFields.item1) {
+          fieldType =
+              type.fields.firstWhereOrNull((f) => f.name == fieldName)?.type;
+
+          if (fieldType != null) {
+            break;
+          }
+        }
+
+        if (fieldType == null) {
+          final owner = objFields.item1.contains(objectType)
+              ? objectType
+              : objFields.item1.first;
+          final message =
+              'Cannot query field "$fieldName" on type "${owner.name}".';
+
+          if (field.field?.fieldName.span case final span?) {
+            throw GraphQLRequestException.fromSourceSpan(message, span);
+          }
+          throw GraphQLRequestException.fromMessage(message);
+        }
+
+        var namedType = fieldType;
+
+        while (true) {
+          if (namedType is GraphQLNonNullableType) {
+            namedType = namedType.ofType;
+          } else if (namedType is GraphQLListType) {
+            namedType = namedType.ofType;
+          } else {
+            break;
+          }
+        }
+
+        final (focusTypes, childParent) = switch (namedType) {
+          GraphQLObjectType() => (<GraphQLObjectType>[namedType], namedType),
+          GraphQLUnionType(:final possibleTypes) => (possibleTypes, null),
+          _ => (const <GraphQLObjectType>[], null),
+        };
+
+        if (focusTypes.isEmpty) {
+          continue;
+        }
+
+        final subSelectionSet = mergeSelectionSets(fields);
+
+        if (subSelectionSet.selections.isEmpty) {
+          continue;
+        }
+
+        for (final focusType in focusTypes) {
+          if (!visited.add((focusType, childParent, fields))) {
+            continue;
+          }
+
+          _rejectUnknownFields(document, subSelectionSet, focusType,
+              fieldVariableValues, globalVariables, visited,
+              parentType: childParent);
+        }
+      }
+    }
+  }
+
+  /// Um conjunto vazio de descidas para [_rejectUnknownFields], que compara
+  /// os tipos e cada campo do grupo pela identidade.
+  Set<_FieldVisit> _newFieldVisits() {
+    const fieldsEquality =
+        ListEquality<SelectionContext>(IdentityEquality<SelectionContext>());
+
+    return HashSet<_FieldVisit>(
+      equals: (a, b) =>
+          identical(a.$1, b.$1) &&
+          identical(a.$2, b.$2) &&
+          fieldsEquality.equals(a.$3, b.$3),
+      hashCode: (visit) => Object.hash(identityHashCode(visit.$1),
+          identityHashCode(visit.$2), fieldsEquality.hash(visit.$3)),
+    );
   }
 
   Map<String?, Tuple2<Set<GraphQLObjectType>, List<SelectionContext>>>
